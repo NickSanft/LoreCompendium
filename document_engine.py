@@ -172,6 +172,63 @@ def _expand_doc_context(doc: Document, n_neighbors: int = 1) -> str:
         return doc.page_content
 
 
+# --- TAG FILTERING ---
+#
+# Chroma metadata filters support only comparison operators ($eq, $ne, $in, ...).
+# There is no substring operator for metadata -- $contains applies to document
+# text via where_document -- and an unsupported operator does not raise, it
+# silently matches zero rows. So a file's tags are written onto each of its
+# chunks twice: as a comma-joined "tags" string for display, and as one boolean
+# key per tag, which is what the retrieval filters actually match on.
+
+_TAG_METADATA_PREFIX = "tag:"
+
+
+def _normalize_tag(tag: str) -> str:
+    """Return the canonical form of a tag, matching what set_tags stores."""
+    return tag.lower().strip()
+
+
+def _tag_metadata_key(tag: str) -> str:
+    """Return the chunk metadata key that marks a chunk as carrying *tag*."""
+    return f"{_TAG_METADATA_PREFIX}{_normalize_tag(tag)}"
+
+
+def _parse_tags(metadata: dict) -> list[str]:
+    """Return the tag list stored on a chunk, parsed from the joined string."""
+    return [t for t in (metadata.get("tags") or "").split(",") if t]
+
+
+def _stamp_tags(splits: list, manifest: dict) -> None:
+    """Stamp each split with its source file's tags from *manifest*, in place."""
+    for split in splits:
+        tags = manifest.get(split.metadata.get("source", ""), {}).get("tags", [])
+        if not tags:
+            continue
+        split.metadata["tags"] = ",".join(tags)
+        for tag in tags:
+            split.metadata[_tag_metadata_key(tag)] = True
+
+
+def _build_metadata_filter(
+    source_filter: Optional[str] = None,
+    tag_filter: Optional[str] = None,
+) -> Optional[dict]:
+    """Build a Chroma ``where`` clause for a source path and/or a tag.
+
+    Returns None when neither filter is given, so callers can omit the clause
+    entirely rather than passing an empty dict.
+    """
+    clauses = []
+    if source_filter:
+        clauses.append({"source": {"$eq": source_filter}})
+    if tag_filter:
+        clauses.append({_tag_metadata_key(tag_filter): {"$eq": True}})
+    if not clauses:
+        return None
+    return clauses[0] if len(clauses) == 1 else {"$and": clauses}
+
+
 # --- BM25 INDEX (rebuilt in-memory after each ingestion) ---
 
 _BM25_INDEX = None          # rank_bm25.BM25Okapi instance
@@ -224,7 +281,8 @@ def _bm25_search(
     if source_filter:
         pairs = [(s, d) for s, d in pairs if d.metadata.get("source") == source_filter]
     if tag_filter:
-        pairs = [(s, d) for s, d in pairs if tag_filter in d.metadata.get("tags", "")]
+        wanted = _normalize_tag(tag_filter)
+        pairs = [(s, d) for s, d in pairs if wanted in _parse_tags(d.metadata)]
 
     pairs.sort(key=lambda x: x[0], reverse=True)
     return [d for s, d in pairs[:k] if s > 0]
@@ -707,12 +765,7 @@ def ingestion_worker():
                         splits = _enrich_line_numbers(splits)
                         splits = _enrich_page_numbers(splits)
                         # Read current tags from manifest and stamp onto each split
-                        manifest_snap = _load_index_manifest()
-                        for split in splits:
-                            src = split.metadata.get("source", "")
-                            t = manifest_snap.get(src, {}).get("tags", [])
-                            if t:
-                                split.metadata["tags"] = ",".join(t)
+                        _stamp_tags(splits, _load_index_manifest())
                         splits = filter_complex_metadata(splits)
                         if splits:
                             GLOBAL_VECTORSTORE.add_documents(splits)
@@ -831,11 +884,7 @@ def initialize_vectorstore():
             splits = _enrich_line_numbers(splits)
             splits = _enrich_page_numbers(splits)
             # Stamp tags from manifest onto each split
-            for split in splits:
-                src = split.metadata.get("source", "")
-                t = manifest.get(src, {}).get("tags", [])
-                if t:
-                    split.metadata["tags"] = ",".join(t)
+            _stamp_tags(splits, manifest)
             splits = filter_complex_metadata(splits)
 
             vectorstore.add_documents(splits)
@@ -920,22 +969,16 @@ def get_retriever(k=4, source_filter: Optional[str] = None, tag_filter: Optional
         k: Number of documents to retrieve.
         source_filter: If provided, restricts results to documents whose
             ``source`` metadata field matches this full file path.
-        tag_filter: If provided, restricts results to documents whose
-            ``tags`` metadata field contains this tag string.
+        tag_filter: If provided, restricts results to chunks carrying this tag.
     """
     global GLOBAL_VECTORSTORE
     if GLOBAL_VECTORSTORE is None:
         initialize_vectorstore()
 
     search_kwargs: dict = {"k": k, "fetch_k": 20, "lambda_mult": 0.5}
-    if source_filter:
-        search_kwargs["filter"] = {"source": source_filter}
-    if tag_filter:
-        tag_f = {"tags": {"$contains": tag_filter}}
-        if "filter" in search_kwargs:
-            search_kwargs["filter"] = {"$and": [search_kwargs["filter"], tag_f]}
-        else:
-            search_kwargs["filter"] = tag_f
+    metadata_filter = _build_metadata_filter(source_filter, tag_filter)
+    if metadata_filter is not None:
+        search_kwargs["filter"] = metadata_filter
 
     return GLOBAL_VECTORSTORE.as_retriever(
         search_type="mmr",
@@ -1434,13 +1477,7 @@ def similarity_search(
     """
     if GLOBAL_VECTORSTORE is None:
         return []
-    filter_dict = {"source": source_filter} if source_filter else None
-    if tag_filter:
-        tag_f = {"tags": {"$contains": tag_filter}}
-        if filter_dict is not None:
-            filter_dict = {"$and": [filter_dict, tag_f]}
-        else:
-            filter_dict = tag_f
+    filter_dict = _build_metadata_filter(source_filter, tag_filter)
     try:
         return GLOBAL_VECTORSTORE.similarity_search_with_relevance_scores(
             query, k=k, filter=filter_dict

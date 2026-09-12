@@ -1211,6 +1211,161 @@ class TestGetSetTags(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Tags — chunk stamping and retrieval filters
+# ---------------------------------------------------------------------------
+
+class TestTagMetadataKey(unittest.TestCase):
+    def test_prefixes_and_normalises(self):
+        from document_engine import _tag_metadata_key
+        self.assertEqual(_tag_metadata_key("canon"), "tag:canon")
+        self.assertEqual(_tag_metadata_key("  CANON  "), "tag:canon")
+
+    def test_distinct_tags_get_distinct_keys(self):
+        from document_engine import _tag_metadata_key
+        self.assertNotEqual(_tag_metadata_key("arc"), _tag_metadata_key("arc-1"))
+
+
+class TestParseTags(unittest.TestCase):
+    def test_missing_key_returns_empty(self):
+        from document_engine import _parse_tags
+        self.assertEqual(_parse_tags({}), [])
+
+    def test_empty_string_returns_empty(self):
+        from document_engine import _parse_tags
+        self.assertEqual(_parse_tags({"tags": ""}), [])
+
+    def test_splits_joined_string(self):
+        from document_engine import _parse_tags
+        self.assertEqual(_parse_tags({"tags": "canon,arc-1"}), ["canon", "arc-1"])
+
+
+class TestStampTags(unittest.TestCase):
+    def _doc(self, source):
+        from langchain_core.documents import Document
+        return Document(page_content="body", metadata={"source": source})
+
+    def test_writes_joined_string_and_boolean_keys(self):
+        from document_engine import _stamp_tags
+        splits = [self._doc("/input/a.txt")]
+        _stamp_tags(splits, {"/input/a.txt": {"tags": ["canon", "arc-1"]}})
+        meta = splits[0].metadata
+        self.assertEqual(meta["tags"], "canon,arc-1")
+        self.assertTrue(meta["tag:canon"])
+        self.assertTrue(meta["tag:arc-1"])
+
+    def test_untagged_file_is_left_alone(self):
+        from document_engine import _stamp_tags
+        splits = [self._doc("/input/a.txt")]
+        _stamp_tags(splits, {"/input/a.txt": {"tags": []}})
+        self.assertNotIn("tags", splits[0].metadata)
+
+    def test_unknown_source_is_left_alone(self):
+        from document_engine import _stamp_tags
+        splits = [self._doc("/input/ghost.txt")]
+        _stamp_tags(splits, {"/input/a.txt": {"tags": ["canon"]}})
+        self.assertNotIn("tags", splits[0].metadata)
+
+    def test_batch_stamps_each_source_with_its_own_tags(self):
+        from document_engine import _stamp_tags
+        splits = [self._doc("/input/a.txt"), self._doc("/input/b.txt")]
+        _stamp_tags(splits, {
+            "/input/a.txt": {"tags": ["canon"]},
+            "/input/b.txt": {"tags": ["homebrew"]},
+        })
+        self.assertIn("tag:canon", splits[0].metadata)
+        self.assertNotIn("tag:homebrew", splits[0].metadata)
+        self.assertIn("tag:homebrew", splits[1].metadata)
+        self.assertNotIn("tag:canon", splits[1].metadata)
+
+
+class TestBuildMetadataFilter(unittest.TestCase):
+    """The filter must use $eq on a per-tag key.
+
+    Chroma has no substring operator for metadata. The previous
+    {"tags": {"$contains": ...}} did not raise, it silently matched zero rows,
+    so every tag-scoped query returned nothing.
+    """
+
+    def test_no_filters_returns_none(self):
+        from document_engine import _build_metadata_filter
+        self.assertIsNone(_build_metadata_filter())
+        self.assertIsNone(_build_metadata_filter(None, None))
+
+    def test_source_only(self):
+        from document_engine import _build_metadata_filter
+        self.assertEqual(
+            _build_metadata_filter(source_filter="/input/a.txt"),
+            {"source": {"$eq": "/input/a.txt"}},
+        )
+
+    def test_tag_only(self):
+        from document_engine import _build_metadata_filter
+        self.assertEqual(
+            _build_metadata_filter(tag_filter="canon"),
+            {"tag:canon": {"$eq": True}},
+        )
+
+    def test_both_are_combined_with_and(self):
+        from document_engine import _build_metadata_filter
+        self.assertEqual(
+            _build_metadata_filter("/input/a.txt", "canon"),
+            {"$and": [{"source": {"$eq": "/input/a.txt"}}, {"tag:canon": {"$eq": True}}]},
+        )
+
+    def test_tag_case_is_normalised(self):
+        from document_engine import _build_metadata_filter
+        self.assertEqual(
+            _build_metadata_filter(tag_filter=" Canon "),
+            {"tag:canon": {"$eq": True}},
+        )
+
+    def test_never_emits_an_unsupported_operator(self):
+        from document_engine import _build_metadata_filter
+        rendered = json.dumps(_build_metadata_filter("/input/a.txt", "canon"))
+        self.assertNotIn("$contains", rendered)
+
+
+class TestBM25TagFilter(unittest.TestCase):
+    """The keyword leg must match tags exactly, not as substrings."""
+
+    def setUp(self):
+        import document_engine
+        from langchain_core.documents import Document
+        self.de = document_engine
+        self._orig_index = document_engine._BM25_INDEX
+        self._orig_docs = document_engine._BM25_DOCS
+        self.docs = [
+            Document(page_content="dagbert the cat", metadata={"source": "a.txt", "tags": "arc-1"}),
+            Document(page_content="dagbert the cat", metadata={"source": "b.txt", "tags": "arc"}),
+            Document(page_content="dagbert the cat", metadata={"source": "c.txt", "tags": "canon,arc-1"}),
+        ]
+        document_engine._BM25_DOCS = self.docs
+        document_engine._BM25_INDEX = MagicMock()
+        document_engine._BM25_INDEX.get_scores.return_value = [3.0, 2.0, 1.0]
+
+    def tearDown(self):
+        self.de._BM25_INDEX = self._orig_index
+        self.de._BM25_DOCS = self._orig_docs
+
+    def _sources(self, tag):
+        return [d.metadata["source"] for d in self.de._bm25_search("dagbert", tag_filter=tag)]
+
+    def test_exact_tag_matches_only_its_own_chunks(self):
+        self.assertEqual(self._sources("arc-1"), ["a.txt", "c.txt"])
+
+    def test_shorter_tag_does_not_match_longer_one(self):
+        # "arc" must not match the chunks tagged "arc-1".
+        self.assertEqual(self._sources("arc"), ["b.txt"])
+
+    def test_substring_of_a_tag_matches_nothing(self):
+        # "an" is a substring of "canon" but is not a tag.
+        self.assertEqual(self._sources("an"), [])
+
+    def test_tag_case_is_normalised(self):
+        self.assertEqual(self._sources(" ARC-1 "), ["a.txt", "c.txt"])
+
+
+# ---------------------------------------------------------------------------
 # _format_location
 # ---------------------------------------------------------------------------
 
