@@ -112,6 +112,124 @@ class TestGetFileSignature(unittest.TestCase):
             os.unlink(path)
 
 
+class TestSignatureChanged(unittest.TestCase):
+    """Change detection must ignore the 'tags' key and mtime.
+
+    A stored manifest entry always carries 'tags' and a freshly computed
+    signature never does. Comparing the two dicts whole made every file look
+    updated on every startup, re-embedding the entire corpus each launch.
+    """
+
+    BASE = {"mtime": 1000.0, "size": 42, "hash": "abc123"}
+
+    def test_identical_content_is_unchanged(self):
+        import document_engine
+        self.assertFalse(document_engine._signature_changed(dict(self.BASE), dict(self.BASE)))
+
+    def test_stored_tags_key_does_not_count_as_a_change(self):
+        import document_engine
+        stored = dict(self.BASE, tags=["canon", "arc-1"])
+        self.assertFalse(document_engine._signature_changed(stored, dict(self.BASE)))
+
+    def test_empty_tags_list_does_not_count_as_a_change(self):
+        import document_engine
+        stored = dict(self.BASE, tags=[])
+        self.assertFalse(document_engine._signature_changed(stored, dict(self.BASE)))
+
+    def test_mtime_only_difference_is_unchanged(self):
+        import document_engine
+        stored = dict(self.BASE, tags=[])
+        current = dict(self.BASE, mtime=9999.0)
+        self.assertFalse(document_engine._signature_changed(stored, current))
+
+    def test_different_hash_is_changed(self):
+        import document_engine
+        stored = dict(self.BASE, tags=[])
+        current = dict(self.BASE, hash="different")
+        self.assertTrue(document_engine._signature_changed(stored, current))
+
+    def test_different_size_is_changed(self):
+        import document_engine
+        stored = dict(self.BASE, tags=[])
+        current = dict(self.BASE, size=43)
+        self.assertTrue(document_engine._signature_changed(stored, current))
+
+    def test_missing_entry_is_changed(self):
+        import document_engine
+        self.assertTrue(document_engine._signature_changed(None, dict(self.BASE)))
+        self.assertTrue(document_engine._signature_changed({}, dict(self.BASE)))
+
+    def test_legacy_entry_without_hash_is_changed(self):
+        import document_engine
+        self.assertTrue(document_engine._signature_changed({"mtime": 1.0}, dict(self.BASE)))
+
+
+class TestManifestRoundTripDetectsNoChange(unittest.TestCase):
+    """End-to-end regression for the re-ingest-on-every-startup bug.
+
+    Writes a real manifest entry through _update_manifest, then compares it
+    against a freshly computed signature for the same untouched file. This is
+    exactly what initialize_vectorstore does on startup, and it must report
+    no change.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        import document_engine
+        self._orig = document_engine.INDEXED_FILES_PATH
+        document_engine.INDEXED_FILES_PATH = os.path.join(self.tmp, "indexed_files.txt")
+
+    def tearDown(self):
+        import document_engine
+        document_engine.INDEXED_FILES_PATH = self._orig
+
+    def _write_file(self, body=b"the lore of Ichlythene"):
+        path = os.path.join(self.tmp, "lore.txt")
+        with open(path, "wb") as f:
+            f.write(body)
+        return path
+
+    def test_untouched_file_is_not_reingested(self):
+        import document_engine
+        path = self._write_file()
+        document_engine._update_manifest("add", path)
+
+        stored = document_engine._load_index_manifest()[path]
+        fresh = document_engine._get_file_signature(path)
+
+        # The stored entry carries the extra key that caused the original bug.
+        self.assertIn("tags", stored)
+        self.assertNotIn("tags", fresh)
+        self.assertNotEqual(stored, fresh)  # whole-dict compare still differs
+        self.assertFalse(document_engine._signature_changed(stored, fresh))
+
+    def test_edited_file_is_reingested(self):
+        import document_engine
+        path = self._write_file()
+        document_engine._update_manifest("add", path)
+        stored = document_engine._load_index_manifest()[path]
+
+        with open(path, "wb") as f:
+            f.write(b"the lore of Ichlythene, revised and expanded")
+        fresh = document_engine._get_file_signature(path)
+
+        self.assertTrue(document_engine._signature_changed(stored, fresh))
+
+    def test_tagged_file_is_not_reingested_on_next_startup(self):
+        # set_tags re-queues the file immediately so chunk metadata picks up the
+        # new tags; the point here is that the *next startup* must not redo it.
+        import document_engine
+        path = self._write_file()
+        document_engine._update_manifest("add", path)
+        document_engine._update_manifest("add", path, tags=["canon"])
+
+        stored = document_engine._load_index_manifest()[path]
+        fresh = document_engine._get_file_signature(path)
+
+        self.assertEqual(stored["tags"], ["canon"])
+        self.assertFalse(document_engine._signature_changed(stored, fresh))
+
+
 class TestUpdateManifest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

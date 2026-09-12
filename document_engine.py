@@ -557,6 +557,27 @@ def _get_file_signature(file_path: str) -> dict:
     }
 
 
+# The signature fields that identify a file's *content*. A stored manifest entry
+# also carries a "tags" key that a freshly computed signature never has, and
+# mtime changes on a git checkout, cloud sync or plain file copy without the
+# content differing — so neither belongs in a change comparison.
+_SIGNATURE_CONTENT_FIELDS = ("hash", "size")
+
+
+def _signature_changed(stored: Optional[dict], current: dict) -> bool:
+    """Return True if *current* differs in content from the *stored* manifest entry.
+
+    Compares only ``_SIGNATURE_CONTENT_FIELDS`` rather than the entries as a
+    whole: a stored entry always has a "tags" key and a fresh signature never
+    does, so a whole-dict comparison reported every file as updated on every
+    startup and re-embedded the entire corpus. A missing or legacy entry (one
+    with no recorded hash) counts as changed so it gets indexed.
+    """
+    if not stored:
+        return True
+    return any(stored.get(f) != current.get(f) for f in _SIGNATURE_CONTENT_FIELDS)
+
+
 def get_duplicate_source(file_path: str) -> Optional[str]:
     """
     Returns the basename of an already-indexed file whose content is identical
@@ -761,7 +782,7 @@ def initialize_vectorstore():
         if file_path not in manifest:
             new_files.append(file_path)
             continue
-        if manifest.get(file_path) != current_files[file_path]:
+        if _signature_changed(manifest.get(file_path), current_files[file_path]):
             updated_files.append(file_path)
 
     # 3. Parallel Loading & Ingestion
