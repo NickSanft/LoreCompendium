@@ -40,7 +40,7 @@ from langchain_experimental.text_splitter import SemanticChunker
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from lore_utils import CHROMA_COLLECTION_NAME, CHROMA_DB_PATH, THINKING_OLLAMA_MODEL, FAST_OLLAMA_MODEL, \
-    EMBEDDING_MODEL, RERANK_MODEL, SUPPORTED_EXTENSIONS, DOC_FOLDER
+    EMBEDDING_MODEL, SUPPORTED_EXTENSIONS, DOC_FOLDER
 
 logger = logging.getLogger(__name__)
 
@@ -303,40 +303,6 @@ def _rrf_merge(ranked_lists: list, k: int = 60) -> list:
             scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank + 1)
             doc_map[key] = doc
     return [doc_map[key] for key in sorted(scores, key=lambda x: scores[x], reverse=True)]
-
-
-def _rerank_documents(query: str, docs: list) -> list:
-    """Re-rank docs using Ollama's rerank API.
-
-    Returns docs in descending relevance order. Falls back to the original
-    order silently if RERANK_MODEL is not configured or the call fails.
-    """
-    if not RERANK_MODEL or not docs:
-        return docs
-    try:
-        import json as _json
-        import urllib.request as _urllib
-        payload = _json.dumps({
-            "model": RERANK_MODEL,
-            "query": query,
-            "documents": [d.page_content for d in docs],
-        }).encode()
-        req = _urllib.Request(
-            "http://localhost:11434/api/rerank",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with _urllib.urlopen(req, timeout=30) as resp:
-            data = _json.loads(resp.read())
-        results = data.get("results") or []
-        if not results:
-            return docs
-        ranked = sorted(results, key=lambda r: r.get("relevance_score", 0.0), reverse=True)
-        return [docs[r["index"]] for r in ranked if r["index"] < len(docs)]
-    except Exception as e:
-        logger.warning(f"[RERANK] {e}")
-        return docs
 
 
 INGESTION_QUEUE = queue.Queue()
@@ -1110,11 +1076,8 @@ def retrieve(state):
     # Merge all result lists with Reciprocal Rank Fusion
     documents: List[Document] = _rrf_merge(vector_lists + [bm25_results])[:6]
 
-    # Optional cross-encoder reranking (only if RERANK_MODEL is configured)
-    documents = _rerank_documents(question, documents)
-
     sources = [os.path.basename(d.metadata.get("source", "?")) for d in documents]
-    logger.debug(f"[RETRIEVE] {len(documents)} doc(s) after hybrid+RRF (rerank={'on' if RERANK_MODEL else 'off'}): {sources}")
+    logger.debug(f"[RETRIEVE] {len(documents)} doc(s) after hybrid+RRF: {sources}")
     return {"documents": documents, "question": question}
 
 

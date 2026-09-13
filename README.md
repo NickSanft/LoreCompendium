@@ -68,7 +68,6 @@ Your bot is now running. Go to Discord and start asking questions!
 - **Hybrid search** — combines vector (semantic) search with BM25 keyword search, merged via Reciprocal Rank Fusion, so both meaning and exact terms are matched
 - **Multi-query retrieval** — generates 2 alternative phrasings of every query to improve recall when document wording differs from the question
 - **Context expansion** — retrieved chunks are expanded with their neighbours before being sent to the LLM, providing richer surrounding context
-- **Cross-encoder reranking** *(optional)* — if a rerank model is configured, retrieved chunks are reordered by a cross-encoder before generation for higher precision
 - **Semantic chunking** — documents are split at topic boundaries rather than fixed character counts, keeping related content together; falls back to character-based splitting for very long sentences
 
 ### Answer Quality
@@ -98,7 +97,7 @@ Two separate LangGraph workflows:
 **RAG Pipeline** (`document_engine.py`)
 `retrieve → grade_documents → [generate_rag | transform_query]`
 
-- **retrieve**: runs up to 3 query variants through MMR vector search + BM25, merges with RRF, optionally reranks
+- **retrieve**: runs up to 3 query variants through MMR vector search + BM25, merges with RRF
 - **grade_documents**: filters irrelevant chunks in parallel using `fast_llm`
 - **transform_query**: rewrites the query with `fast_llm` if no relevant chunks are found (up to 3 retries)
 - **generate_rag**: expands chunk context, prepends conversation history, streams the answer, checks faithfulness, appends a Sources footer
@@ -148,12 +147,9 @@ Create `config.json` in the project root:
   "role_description": "Bot personality description",
   "thinking_ollama_model": "gpt-oss",
   "fast_ollama_model": "llama3.2",
-  "embedding_model": "mxbai-embed-large",
-  "rerank_model": ""
+  "embedding_model": "mxbai-embed-large"
 }
 ```
-
-`rerank_model` is optional. Set it to a model like `mxbai-rerank-large` (requires `ollama pull mxbai-rerank-large`) to enable cross-encoder reranking. Leave blank to skip.
 
 All settings can also be edited at runtime via the web UI Settings page.
 

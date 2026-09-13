@@ -60,17 +60,6 @@
       </p>
     </div>
 
-    <div class="form-group" style="margin-bottom:1.5rem;">
-      <label class="form-label" for="rerank_model">Rerank model <span class="text-muted text-sm">(optional)</span></label>
-      <input id="rerank_model" name="rerank_model"
-             type="text" class="form-control"
-             value="{{ rerank_model }}"
-             placeholder="e.g. mxbai-rerank-large (leave blank to disable)" />
-      <p class="text-muted text-sm" style="margin-top:.3rem;">
-        If set, retrieved chunks are reordered by a cross-encoder before generation. Run <code>ollama pull mxbai-rerank-large</code> first.
-      </p>
-    </div>
-
     <div class="flex gap-1 items-center">
       <button type="submit" class="btn btn-primary">Save settings</button>
       <span class="htmx-indicator flex items-center gap-1">
