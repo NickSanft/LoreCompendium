@@ -6,13 +6,45 @@ vector search, and the SSE streaming endpoint. All document_engine calls are
 mocked so tests run without Ollama or ChromaDB.
 """
 import concurrent.futures
+import html
 import os
 import queue as q_module
+import re
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _parse_sse(stream: str) -> list[str]:
+    """Parse a server-sent event stream the way a browser does.
+
+    Follows the WHATWG event-stream interpretation rules: lines end at CRLF, CR
+    or LF; a blank line dispatches the buffered event; each ``data:`` line
+    contributes one line of data with a single leading space stripped; lines
+    with no colon are fields with an empty value and are ignored. Returns the
+    data of each dispatched event, in order.
+
+    Asserting on parsed events rather than on raw response bytes is the point:
+    a truncated event still contains every word somewhere in the body, which
+    is how a newline bug in the stream went unnoticed.
+    """
+    events, buf = [], []
+    for line in re.split(r"\r\n|\r|\n", stream):
+        if line == "":
+            if buf:
+                events.append("\n".join(buf))
+            buf = []
+            continue
+        if line.startswith(":"):
+            continue
+        field, _, value = line.partition(":")
+        if value.startswith(" "):
+            value = value[1:]
+        if field == "data":
+            buf.append(value)
+    return events
 
 
 def _make_client():
@@ -224,6 +256,132 @@ class TestSearchStream(unittest.TestCase):
             self.assertIsNotNone(r)
         finally:
             web_app._jobs.pop(job_id, None)
+
+
+class TestSseEvent(unittest.TestCase):
+    """_sse_event must survive a browser's event-stream parser byte for byte."""
+
+    def _roundtrip(self, payload):
+        from web_app import _sse_event
+        events = _parse_sse(_sse_event(payload))
+        self.assertEqual(len(events), 1, "payload must arrive as exactly one event")
+        return events[0]
+
+    def test_single_line(self):
+        self.assertEqual(self._roundtrip("hello"), "hello")
+
+    def test_multiple_lines(self):
+        self.assertEqual(self._roundtrip("one\ntwo\nthree"), "one\ntwo\nthree")
+
+    def test_blank_line_does_not_dispatch_early(self):
+        # A blank line in a single data: field would end the event right there.
+        self.assertEqual(self._roundtrip("before\n\nafter"), "before\n\nafter")
+
+    def test_leading_and_trailing_newlines_survive(self):
+        self.assertEqual(self._roundtrip("\nmiddle\n"), "\nmiddle\n")
+
+    def test_indentation_survives(self):
+        self.assertEqual(self._roundtrip("a\n    indented"), "a\n    indented")
+
+    def test_cr_and_crlf_are_line_breaks(self):
+        # SSE treats both as terminators; they arrive normalised to LF.
+        self.assertEqual(self._roundtrip("a\r\nb\rc"), "a\nb\nc")
+
+    def test_non_sse_line_separators_are_not_split(self):
+        # str.splitlines() would break on these; SSE does not, so neither may we.
+        payload = "form\x0cfeed and line separator"
+        self.assertEqual(self._roundtrip(payload), payload)
+
+    def test_empty_payload(self):
+        self.assertEqual(self._roundtrip(""), "")
+
+    def test_ends_with_exactly_one_blank_line(self):
+        from web_app import _sse_event
+        encoded = _sse_event("a\nb")
+        self.assertTrue(encoded.endswith("\n\n"))
+        self.assertFalse(encoded.endswith("\n\n\n"))
+
+
+class TestSearchStreamMultilineAnswers(unittest.TestCase):
+    """Regression tests for answers being cut off at their first line break.
+
+    generate_rag always appends a multi-line Sources footer, so every real
+    answer contains newlines. Before the fix each event went out as a single
+    data: field and the browser received only the first line.
+    """
+
+    ANSWER = (
+        "Dagbert is a tortoiseshell cat.\nShe is loyal to the party.\n\n"
+        "---\n**Sources:**\n[1] FourthCampaignGuide.docx — Page 3"
+    )
+
+    def setUp(self):
+        self.client = _make_client()
+
+    def _stream(self, job_id, chunks, sentinel=True):
+        import web_app
+        sq = q_module.Queue()
+        for chunk in chunks:
+            sq.put(chunk)
+        if sentinel:
+            sq.put(None)
+        future = concurrent.futures.Future()
+        future.set_result("answer")
+        web_app._jobs[job_id] = {"sq": sq, "future": future}
+        try:
+            return _parse_sse(self.client.get(f"/search/stream/{job_id}").text)
+        finally:
+            web_app._jobs.pop(job_id, None)
+
+    def _pre_text(self, event_html):
+        match = re.search(r"<pre class=[\"']answer-text[\"']>(.*?)</pre>", event_html, re.S)
+        self.assertIsNotNone(match, f"no complete <pre> in event: {event_html!r}")
+        return html.unescape(match.group(1))
+
+    def test_final_event_carries_the_whole_answer(self):
+        events = self._stream("ml-final", [self.ANSWER[i:i + 20] for i in range(0, len(self.ANSWER), 20)])
+        final = events[-1]
+        self.assertEqual(self._pre_text(final), self.ANSWER)
+        self.assertIn("Sources", final)
+
+    def test_final_event_includes_the_copy_button(self):
+        events = self._stream("ml-copy", [self.ANSWER])
+        final = events[-1]
+        self.assertIn('class="result-footer"', final)
+        match = re.search(r'data-text="(.*?)"', final, re.S)
+        self.assertIsNotNone(match)
+        self.assertEqual(html.unescape(match.group(1)), self.ANSWER)
+
+    def test_answer_from_a_task_that_died_is_not_truncated(self):
+        # No sentinel: the background task ended without signalling completion.
+        events = self._stream("ml-died", [self.ANSWER], sentinel=False)
+        self.assertEqual(self._pre_text(events[-1]), self.ANSWER)
+
+    def test_intermediate_updates_are_not_truncated(self):
+        import web_app
+        job_id = "ml-intermediate"
+        sq = q_module.Queue()
+        sq.put(self.ANSWER)
+        future = concurrent.futures.Future()  # still running: forces the throttled path
+
+        def finish_later():
+            import time as _time
+            _time.sleep(0.3)
+            sq.put(None)
+            future.set_result("answer")
+
+        import threading
+        threading.Thread(target=finish_later, daemon=True).start()
+        web_app._jobs[job_id] = {"sq": sq, "future": future}
+        with patch.object(web_app, "_STREAM_INTERVAL", 0.0):
+            try:
+                events = _parse_sse(self.client.get(f"/search/stream/{job_id}").text)
+            finally:
+                web_app._jobs.pop(job_id, None)
+
+        intermediate = [e for e in events if "▌" in e]
+        self.assertTrue(intermediate, "expected at least one intermediate update")
+        self.assertEqual(self._pre_text(intermediate[0]).rstrip("▌"), self.ANSWER)
 
 
 # ---------------------------------------------------------------------------

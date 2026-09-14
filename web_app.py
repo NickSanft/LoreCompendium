@@ -3,6 +3,7 @@ import html as html_mod
 import logging
 import os as _os
 import queue
+import re
 import sys
 import time
 import uuid
@@ -62,6 +63,26 @@ templates.env.filters["format_location"] = _format_location
 _MAX_QUERY_LENGTH = 500
 _STREAM_INTERVAL = 0.5   # seconds between intermediate SSE edits
 _jobs: dict[str, dict] = {}   # job_id -> {"sq": Queue, "future": Future}
+
+# The only line terminators the SSE wire format recognises.
+_SSE_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+
+
+def _sse_event(data: str) -> str:
+    """Encode *data* as a single server-sent event.
+
+    In the SSE format a line break ends the ``data:`` field and a blank line
+    dispatches the event, so a payload yielded as one ``data:`` line is cut at
+    its first newline: the browser receives only the first line of the answer,
+    and the closing tags, Sources footer and Copy button never arrive. Each
+    physical line therefore gets its own ``data:`` field, which the browser
+    rejoins with ``\\n`` to reproduce the payload exactly.
+
+    Splits only on CRLF, CR and LF. ``str.splitlines()`` would also split on
+    form feeds, U+2028 and other characters SSE does not treat as breaks,
+    silently rewriting them as newlines.
+    """
+    return "".join(f"data: {line}\n" for line in _SSE_LINE_BREAK.split(data)) + "\n"
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -430,7 +451,7 @@ async def search_stream(job_id: str):
                         f'</div>'
                         f'</div>'
                     )
-                    yield f"data: {final_html}\n\n"
+                    yield _sse_event(final_html)
                     _jobs.pop(job_id, None)
                     return
                 accumulated += chunk
@@ -440,7 +461,7 @@ async def search_stream(job_id: str):
             if future.done() and sq.empty():
                 if accumulated:
                     escaped = html_mod.escape(accumulated)
-                    yield f"data: <pre class='answer-text'>{escaped}</pre>\n\n"
+                    yield _sse_event(f"<pre class='answer-text'>{escaped}</pre>")
                 _jobs.pop(job_id, None)
                 return
 
@@ -449,7 +470,7 @@ async def search_stream(job_id: str):
                 now = time.monotonic()
                 if now - last_sent >= _STREAM_INTERVAL:
                     escaped = html_mod.escape(accumulated)
-                    yield f"data: <pre class='answer-text'>{escaped}▌</pre>\n\n"
+                    yield _sse_event(f"<pre class='answer-text'>{escaped}▌</pre>")
                     last_sent = now
 
             await asyncio.sleep(0.05)
