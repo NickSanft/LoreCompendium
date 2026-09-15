@@ -497,7 +497,10 @@ async def on_message(message: discord.Message):
 
     stream_q: queue.Queue = queue.Queue()
     query_task = asyncio.ensure_future(
-        asyncio.to_thread(ask_stuff, message_clean, author, MessageSource.DISCORD_TEXT, stream_q)
+        # Key memory on the immutable account ID; usernames can collide once
+        # normalised and change when a user renames themselves.
+        asyncio.to_thread(ask_stuff, message_clean, str(message.author.id), MessageSource.DISCORD_TEXT,
+                          stream_q, author)
     )
     await _stream_to_message(original_message, stream_q, query_task)
 

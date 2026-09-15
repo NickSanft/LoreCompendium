@@ -2,8 +2,9 @@
 Tests for discord_main.py
 
 Covers pure utility functions (split_into_chunks, _validate_query,
-_check_rate_limit) since the Discord event handlers require a live bot
-connection.
+_check_rate_limit), plus the conversational branch of on_message, which is
+called directly with a mocked message since the handlers otherwise need a live
+bot connection.
 """
 import asyncio
 import os
@@ -233,6 +234,53 @@ class TestCheckRateLimit(unittest.TestCase):
         remaining = _check_rate_limit("user1")
         self.assertGreater(remaining, 0)
         self.assertLessEqual(remaining, 10)
+
+
+class TestOnMessageConversationIdentity(unittest.IsolatedAsyncioTestCase):
+    """Conversational replies must be keyed on the Discord account ID.
+
+    The username was once used as the memory key, and conversation.py stripped
+    it to alphanumerics, so distinct users could share one memory.
+    """
+
+    async def _run_dm(self, author_id, author_name):
+        from unittest.mock import PropertyMock
+        import discord
+        import discord_main
+
+        discord_main._user_last_query.clear()
+        message = MagicMock()
+        message.attachments = []
+        message.author.id = author_id
+        message.author.name = author_name
+        message.clean_content = "Who is Dagbert?"
+        message.channel = MagicMock(spec=discord.DMChannel)
+        message.channel.send = AsyncMock(return_value=MagicMock())
+
+        bot_user = MagicMock()
+        bot_user.mentioned_in.return_value = False
+
+        with patch.object(type(discord_main.client), "user", new_callable=PropertyMock, return_value=bot_user), \
+                patch.object(discord_main, "ask_stuff", return_value="answer") as mock_ask, \
+                patch.object(discord_main, "_stream_to_message", new=AsyncMock()), \
+                patch.object(discord_main, "chunk_and_send", new=AsyncMock()):
+            await discord_main.on_message(message)
+        return mock_ask
+
+    async def test_memory_key_is_the_account_id(self):
+        mock_ask = await self._run_dm(123456789012345678, "nicksanft")
+        mock_ask.assert_called_once()
+        self.assertEqual(mock_ask.call_args.args[1], "123456789012345678")
+
+    async def test_username_is_passed_only_as_the_display_name(self):
+        mock_ask = await self._run_dm(123456789012345678, "nicksanft")
+        self.assertEqual(mock_ask.call_args.args[4], "nicksanft")
+
+    async def test_accounts_sharing_a_username_get_distinct_keys(self):
+        # Legacy discriminator accounts (name#1234, name#5678) share .name.
+        first = await self._run_dm(111, "nick")
+        second = await self._run_dm(222, "nick")
+        self.assertNotEqual(first.call_args.args[1], second.call_args.args[1])
 
 
 if __name__ == "__main__":

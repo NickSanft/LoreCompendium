@@ -1,7 +1,8 @@
 import logging
-import re
 import queue as _queue_module
+from typing import Optional
 
+from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langchain_ollama import ChatOllama
@@ -75,7 +76,7 @@ def conversation(state: MessagesState, config: RunnableConfig):
     # Pass the full accumulated history so the inner agent has conversation context
     inputs = {"messages": [("system", get_system_description())] + messages}
 
-    sq = _stream_queues.get(user_id_clean := config.get("configurable", {}).get("user_id", ""))
+    sq = _stream_queues.get(config.get("configurable", {}).get("user_id", ""))
     final_state = None
 
     if sq is not None:
@@ -97,7 +98,10 @@ def conversation(state: MessagesState, config: RunnableConfig):
                     logger.debug(f"Tool calls: {[tc.get('name', '') for tc in latest.tool_calls]}")
         resp = final_state["messages"][-1].content if final_state and "messages" in final_state else ""
 
-    return {'messages': [resp]}
+    # Must be an AIMessage: MessagesState coerces a bare string to a HumanMessage,
+    # which checkpointed every reply as a user turn, so on the next message the
+    # model read its own previous answers as things the user had said.
+    return {"messages": [AIMessage(content=resp)]}
 
 
 def get_source_info(source: MessageSource, user_id: str) -> str:
@@ -119,19 +123,27 @@ def format_prompt(prompt: str, source: MessageSource, user_id: str) -> str:
     """
 
 
-def ask_stuff(base_prompt: str, user_id: str, source: MessageSource, stream_queue=None) -> str:
-    user_id_clean = re.sub(r'[^a-zA-Z0-9]', '', user_id)
-    full_prompt = format_prompt(base_prompt, source, user_id_clean)
+def ask_stuff(base_prompt: str, user_id: str, source: MessageSource, stream_queue=None,
+              display_name: Optional[str] = None) -> str:
+    """Answer *base_prompt* in the conversation thread belonging to *user_id*.
+
+    *user_id* is the conversation memory key and is used verbatim, so it must be
+    unique per person: pass a stable account ID, not a username. It was once
+    stripped to alphanumerics, which merged distinct users such as "a.b" and
+    "ab" into one shared memory. *display_name* is what the model is told to
+    call the user, and defaults to *user_id*.
+    """
+    full_prompt = format_prompt(base_prompt, source, display_name or user_id)
 
     logger.debug(f"[CONVERSATION] → {THINKING_OLLAMA_MODEL}"
                  f"\n  system : {get_system_description()}"
                  f"\n  prompt : {full_prompt}")
 
     if stream_queue is not None:
-        _stream_queues[user_id_clean] = stream_queue
+        _stream_queues[user_id] = stream_queue
 
     try:
-        config = {"configurable": {"user_id": user_id_clean, "thread_id": user_id_clean}}
+        config = {"configurable": {"user_id": user_id, "thread_id": user_id}}
         inputs = {"messages": [("user", full_prompt)]}
 
         final_state = None
@@ -150,7 +162,7 @@ def ask_stuff(base_prompt: str, user_id: str, source: MessageSource, stream_queu
         logger.debug(f"[CONVERSATION] final response: {final_text!r}")
         return final_text
     finally:
-        _stream_queues.pop(user_id_clean, None)
+        _stream_queues.pop(user_id, None)
         if stream_queue is not None:
             stream_queue.put(None)  # sentinel
 
