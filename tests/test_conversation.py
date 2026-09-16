@@ -203,6 +203,152 @@ class TestConversationMemory(unittest.TestCase):
         self.assertEqual(len(self._thread(f"ab-{self.run_id}")), 2)
 
 
+class TestOverlappingTurns(unittest.TestCase):
+    """One conversational turn per user at a time, with per-request streaming.
+
+    A reply can take longer than Discord's rate-limit window, so a user can send
+    a second message while the first is still generating. Overlapping turns on
+    one memory thread each load the same checkpoint and write back separately:
+    whichever finishes last wins, and the other reply vanishes from memory.
+
+    Concurrency is coordinated with threading.Event rather than sleeps, so the
+    ordering is deterministic.
+    """
+
+    def setUp(self):
+        import uuid
+        self.run_id = uuid.uuid4().hex
+
+    def _blocking_agent(self, started, release, reply="first reply"):
+        from langchain_core.messages import AIMessage, AIMessageChunk
+
+        def agent_stream(inputs, config=None, stream_mode=None):
+            started.set()
+            release.wait(timeout=5)
+            if stream_mode == "messages":
+                yield (AIMessageChunk(content=reply), {})
+            else:
+                yield {"messages": list(inputs["messages"]) + [AIMessage(content=reply)]}
+        return agent_stream
+
+    def _start_blocked_turn(self, user, stream_queue=None):
+        """Start a turn for *user* in a thread and return once it holds the turn."""
+        import threading
+        import conversation
+        from lore_utils import MessageSource
+        started, release = threading.Event(), threading.Event()
+        patcher = patch.object(conversation.conversation_react_agent, "stream",
+                               side_effect=self._blocking_agent(started, release))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        result = {}
+
+        def run():
+            result["reply"] = conversation.ask_stuff("first question", user, MessageSource.DISCORD_TEXT, stream_queue)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.assertTrue(started.wait(timeout=5), "first turn never reached the model")
+        return release, thread, result
+
+    def _drain(self, q):
+        items = []
+        while True:
+            item = q.get(timeout=5)
+            if item is None:
+                return items
+            items.append(item)
+
+    def test_overlapping_turn_for_the_same_user_is_refused(self):
+        import conversation
+        from lore_utils import MessageSource
+        user = f"u-{self.run_id}"
+        release, thread, _ = self._start_blocked_turn(user)
+        try:
+            with self.assertRaises(conversation.ConversationInProgressError):
+                conversation.ask_stuff("second question", user, MessageSource.DISCORD_TEXT)
+        finally:
+            release.set()
+            thread.join(timeout=5)
+
+    def test_refused_turn_still_closes_its_stream(self):
+        import queue
+        import conversation
+        from lore_utils import MessageSource
+        user = f"u-{self.run_id}"
+        release, thread, _ = self._start_blocked_turn(user)
+        second_q = queue.Queue()
+        try:
+            with self.assertRaises(conversation.ConversationInProgressError):
+                conversation.ask_stuff("second question", user, MessageSource.DISCORD_TEXT, second_q)
+            self.assertEqual(self._drain(second_q), [])  # sentinel arrives, nothing else
+        finally:
+            release.set()
+            thread.join(timeout=5)
+
+    def test_refused_overlap_does_not_drop_the_first_reply_from_memory(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        import conversation
+        from lore_utils import MessageSource
+        user = f"u-{self.run_id}"
+        release, thread, result = self._start_blocked_turn(user)
+        with self.assertRaises(conversation.ConversationInProgressError):
+            conversation.ask_stuff("second question", user, MessageSource.DISCORD_TEXT)
+        release.set()
+        thread.join(timeout=5)
+        self.assertEqual(result["reply"], "first reply")
+
+        def second_agent(inputs, config=None, stream_mode=None):
+            yield {"messages": list(inputs["messages"]) + [AIMessage(content="second reply")]}
+
+        with patch.object(conversation.conversation_react_agent, "stream", side_effect=second_agent):
+            conversation.ask_stuff("second question, resent", user, MessageSource.DISCORD_TEXT)
+
+        messages = conversation.app.get_state({"configurable": {"thread_id": user}}).values["messages"]
+        self.assertEqual([type(m) for m in messages], [HumanMessage, AIMessage, HumanMessage, AIMessage])
+        self.assertEqual([m.content for m in messages if isinstance(m, AIMessage)], ["first reply", "second reply"])
+
+    def test_different_users_are_not_serialised_against_each_other(self):
+        import conversation
+        from langchain_core.messages import AIMessage
+        from lore_utils import MessageSource
+        release, thread, _ = self._start_blocked_turn(f"busy-{self.run_id}")
+        try:
+            def other_agent(inputs, config=None, stream_mode=None):
+                yield {"messages": list(inputs["messages"]) + [AIMessage(content="other reply")]}
+
+            with patch.object(conversation.conversation_react_agent, "stream", side_effect=other_agent):
+                reply = conversation.ask_stuff("hello", f"other-{self.run_id}", MessageSource.DISCORD_TEXT)
+            self.assertEqual(reply, "other reply")
+        finally:
+            release.set()
+            thread.join(timeout=5)
+
+    def test_turn_is_released_after_a_failure(self):
+        import conversation
+        from langchain_core.messages import AIMessage
+        from lore_utils import MessageSource
+        user = f"u-{self.run_id}"
+        with patch.object(conversation.conversation_react_agent, "stream", side_effect=RuntimeError("ollama down")):
+            with self.assertRaises(RuntimeError):
+                conversation.ask_stuff("q", user, MessageSource.DISCORD_TEXT)
+
+        def ok_agent(inputs, config=None, stream_mode=None):
+            yield {"messages": list(inputs["messages"]) + [AIMessage(content="recovered")]}
+
+        with patch.object(conversation.conversation_react_agent, "stream", side_effect=ok_agent):
+            self.assertEqual(conversation.ask_stuff("q", user, MessageSource.DISCORD_TEXT), "recovered")
+
+    def test_stream_queue_travels_with_its_own_request(self):
+        import queue
+        user = f"u-{self.run_id}"
+        own_q = queue.Queue()
+        release, thread, _ = self._start_blocked_turn(user, stream_queue=own_q)
+        release.set()
+        thread.join(timeout=5)
+        self.assertEqual("".join(self._drain(own_q)), "first reply")
+
+
 class TestHistoryTrimming(unittest.TestCase):
     def test_history_trimmed_to_max(self):
         """conversation() should trim history to MAX_HISTORY_MESSAGES before passing to the agent."""

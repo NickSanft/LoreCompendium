@@ -1,5 +1,5 @@
 import logging
-import queue as _queue_module
+import threading
 from typing import Optional
 
 from langchain_core.messages import AIMessage
@@ -15,8 +15,6 @@ import document_engine
 from lore_utils import MessageSource, SYSTEM_DESCRIPTION, THINKING_OLLAMA_MODEL
 
 logger = logging.getLogger(__name__)
-
-_stream_queues: dict[str, _queue_module.Queue] = {}
 
 CONVERSATION_NODE = "conversation"
 MAX_HISTORY_MESSAGES = 20  # retain the last ~10 exchanges to cap memory growth
@@ -76,7 +74,9 @@ def conversation(state: MessagesState, config: RunnableConfig):
     # Pass the full accumulated history so the inner agent has conversation context
     inputs = {"messages": [("system", get_system_description())] + messages}
 
-    sq = _stream_queues.get(config.get("configurable", {}).get("user_id", ""))
+    # The stream queue travels with this request's config rather than a shared
+    # per-user slot, so an overlapping request can never read or clear it.
+    sq = config.get("configurable", {}).get("stream_queue")
     final_state = None
 
     if sq is not None:
@@ -123,6 +123,27 @@ def format_prompt(prompt: str, source: MessageSource, user_id: str) -> str:
     """
 
 
+class ConversationInProgressError(RuntimeError):
+    """Raised when a user already has a conversational turn being generated."""
+
+
+# Overlapping turns on one memory thread each load the same checkpoint and write
+# back independently, so whichever finishes last overwrites the other: a whole
+# reply vanishes from memory, and the later turn is generated without ever
+# seeing the earlier answer. One lock per memory thread keeps turns from overlapping.
+_turn_locks: dict[str, threading.Lock] = {}
+_turn_locks_guard = threading.Lock()
+
+
+def _turn_lock(user_id: str) -> threading.Lock:
+    """Return the lock that serialises turns on *user_id*'s memory thread."""
+    with _turn_locks_guard:
+        lock = _turn_locks.get(user_id)
+        if lock is None:
+            lock = _turn_locks[user_id] = threading.Lock()
+        return lock
+
+
 def ask_stuff(base_prompt: str, user_id: str, source: MessageSource, stream_queue=None,
               display_name: Optional[str] = None) -> str:
     """Answer *base_prompt* in the conversation thread belonging to *user_id*.
@@ -132,18 +153,25 @@ def ask_stuff(base_prompt: str, user_id: str, source: MessageSource, stream_queu
     stripped to alphanumerics, which merged distinct users such as "a.b" and
     "ab" into one shared memory. *display_name* is what the model is told to
     call the user, and defaults to *user_id*.
+
+    Raises ConversationInProgressError instead of waiting if *user_id* already
+    has a turn in progress, so a stalled model call cannot pile up blocked
+    threads. *stream_queue* always receives its closing sentinel, even then.
     """
-    full_prompt = format_prompt(base_prompt, source, display_name or user_id)
-
-    logger.debug(f"[CONVERSATION] → {THINKING_OLLAMA_MODEL}"
-                 f"\n  system : {get_system_description()}"
-                 f"\n  prompt : {full_prompt}")
-
-    if stream_queue is not None:
-        _stream_queues[user_id] = stream_queue
+    lock = _turn_lock(user_id)
+    if not lock.acquire(blocking=False):
+        if stream_queue is not None:
+            stream_queue.put(None)  # sentinel
+        raise ConversationInProgressError(user_id)
 
     try:
-        config = {"configurable": {"user_id": user_id, "thread_id": user_id}}
+        full_prompt = format_prompt(base_prompt, source, display_name or user_id)
+
+        logger.debug(f"[CONVERSATION] → {THINKING_OLLAMA_MODEL}"
+                     f"\n  system : {get_system_description()}"
+                     f"\n  prompt : {full_prompt}")
+
+        config = {"configurable": {"user_id": user_id, "thread_id": user_id, "stream_queue": stream_queue}}
         inputs = {"messages": [("user", full_prompt)]}
 
         final_state = None
@@ -162,7 +190,7 @@ def ask_stuff(base_prompt: str, user_id: str, source: MessageSource, stream_queu
         logger.debug(f"[CONVERSATION] final response: {final_text!r}")
         return final_text
     finally:
-        _stream_queues.pop(user_id, None)
+        lock.release()
         if stream_queue is not None:
             stream_queue.put(None)  # sentinel
 

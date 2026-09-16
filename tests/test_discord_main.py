@@ -283,5 +283,123 @@ class TestOnMessageConversationIdentity(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(first.call_args.args[1], second.call_args.args[1])
 
 
+class TestOnMessageOverlappingTurns(unittest.IsolatedAsyncioTestCase):
+    """A user must not start a second conversational turn while one is generating.
+
+    Replies routinely outlast the 10-second rate limit, so the cooldown alone
+    does not prevent overlap.
+    """
+
+    def setUp(self):
+        import discord_main
+        discord_main._user_last_query.clear()
+        discord_main._conversations_in_progress.clear()
+        self.addCleanup(discord_main._conversations_in_progress.clear)
+
+    def _dm(self, author_id=123456789012345678, content="Who is Dagbert?"):
+        import discord
+        message = MagicMock()
+        message.attachments = []
+        message.author.id = author_id
+        message.author.name = "nicksanft"
+        message.clean_content = content
+        message.channel = MagicMock(spec=discord.DMChannel)
+        message.channel.send = AsyncMock(return_value=MagicMock())
+        return message
+
+    def _patches(self, ask_stuff):
+        from contextlib import ExitStack
+        from unittest.mock import PropertyMock
+        import discord_main
+        bot_user = MagicMock()
+        bot_user.mentioned_in.return_value = False
+        stack = ExitStack()
+        stack.enter_context(patch.object(type(discord_main.client), "user",
+                                         new_callable=PropertyMock, return_value=bot_user))
+        stack.enter_context(patch.object(discord_main, "ask_stuff", side_effect=ask_stuff))
+        stack.enter_context(patch.object(discord_main, "_stream_to_message", new=AsyncMock()))
+        chunk_and_send = stack.enter_context(patch.object(discord_main, "chunk_and_send", new=AsyncMock()))
+        return stack, chunk_and_send
+
+    def _sent_texts(self, message):
+        return [c.args[0] for c in message.channel.send.call_args_list if c.args]
+
+    async def test_second_message_during_a_reply_is_refused(self):
+        import threading
+        import discord_main
+        started, release = threading.Event(), threading.Event()
+        calls = []
+
+        def blocking_ask(*args):
+            calls.append(args)
+            started.set()
+            release.wait(timeout=5)
+            return "first answer"
+
+        stack, _ = self._patches(blocking_ask)
+        with stack:
+            first_msg, second_msg = self._dm(content="first"), self._dm(content="second")
+            first = asyncio.create_task(discord_main.on_message(first_msg))
+            self.assertTrue(await asyncio.to_thread(started.wait, 5), "first reply never started")
+
+            await discord_main.on_message(second_msg)
+
+            release.set()
+            await asyncio.wait_for(first, timeout=5)
+
+        self.assertEqual(len(calls), 1, "the overlapping message must not reach the model")
+        self.assertIn(discord_main._CONVERSATION_BUSY_MESSAGE, self._sent_texts(second_msg))
+        self.assertNotIn("▌", self._sent_texts(second_msg), "no placeholder should be posted for a refusal")
+
+    async def test_refusal_does_not_spend_the_cooldown(self):
+        import discord_main
+        user_key = "123456789012345678"
+        discord_main._conversations_in_progress.add(user_key)
+        discord_main._user_last_query[user_key] = 1000.0
+        stack, _ = self._patches(lambda *a: "unused")
+        with stack:
+            await discord_main.on_message(self._dm())
+        self.assertEqual(discord_main._user_last_query[user_key], 1000.0)
+
+    async def test_user_can_message_again_once_the_reply_is_sent(self):
+        import discord_main
+        stack, _ = self._patches(lambda *a: "answer")
+        with stack:
+            await discord_main.on_message(self._dm())
+            self.assertNotIn("123456789012345678", discord_main._conversations_in_progress)
+
+    async def test_in_progress_flag_is_cleared_when_the_reply_fails(self):
+        import discord_main
+
+        def failing_ask(*args):
+            raise RuntimeError("model crashed")
+
+        stack, _ = self._patches(failing_ask)
+        with stack:
+            await discord_main.on_message(self._dm())
+        self.assertNotIn("123456789012345678", discord_main._conversations_in_progress)
+
+    async def test_engine_refusal_is_shown_as_the_busy_message(self):
+        import discord_main
+        from conversation import ConversationInProgressError
+
+        def refusing_ask(*args):
+            raise ConversationInProgressError(args[1])
+
+        stack, chunk_and_send = self._patches(refusing_ask)
+        with stack:
+            await discord_main.on_message(self._dm())
+        self.assertEqual(chunk_and_send.call_args.args[2], discord_main._CONVERSATION_BUSY_MESSAGE)
+
+    async def test_other_users_are_not_blocked(self):
+        import discord_main
+        discord_main._conversations_in_progress.add("111")
+        calls = []
+        stack, _ = self._patches(lambda *a: calls.append(a) or "answer")
+        with stack:
+            await discord_main.on_message(self._dm(author_id=222))
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

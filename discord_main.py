@@ -10,7 +10,7 @@ import os
 from discord import app_commands
 from discord.ext import commands
 
-from conversation import ask_stuff
+from conversation import ConversationInProgressError, ask_stuff
 from document_engine import (
     query_documents, query_documents_scoped, initialize_vectorstore,
     get_indexed_files, get_chunk_counts, get_duplicate_source, trigger_reindex,
@@ -27,6 +27,12 @@ logger = logging.getLogger(__name__)
 _RATE_LIMIT_SECONDS = 10
 _MAX_QUERY_LENGTH = 500
 _user_last_query: dict[str, float] = {}
+
+# Account IDs with a conversational reply still generating. A reply can take
+# longer than the rate-limit window, so the cooldown alone does not stop a user
+# overlapping their own turns. Only touched on the event loop, so no lock.
+_conversations_in_progress: set[str] = set()
+_CONVERSATION_BUSY_MESSAGE = "I'm still answering your previous message. Send this one again once I've replied."
 
 # /lore conversation history: user_id -> deque of {"role", "content"} dicts
 _LORE_HISTORY_MAX_TURNS = 3  # Q&A pairs retained per user
@@ -480,37 +486,50 @@ async def on_message(message: discord.Message):
 
     message_clean = message.clean_content
     author = message.author.name
+    # Key memory on the immutable account ID; usernames can collide once
+    # normalised and change when a user renames themselves.
+    user_key = str(message.author.id)
 
     error = _validate_query(message_clean)
     if error:
         await message.channel.send(error)
         return
 
-    remaining = _check_rate_limit(str(message.author.id))
+    # Checked before the rate limit so a refused message does not spend the cooldown.
+    if user_key in _conversations_in_progress:
+        await message.channel.send(_CONVERSATION_BUSY_MESSAGE)
+        return
+
+    remaining = _check_rate_limit(user_key)
     if remaining > 0:
         await message.channel.send(f"Please wait {remaining:.1f}s before sending another message.")
         return
 
-    logger.info(f"Conversational request from {author}: {message_clean}")
-
-    original_message = await message.channel.send("▌")
-
-    stream_q: queue.Queue = queue.Queue()
-    query_task = asyncio.ensure_future(
-        # Key memory on the immutable account ID; usernames can collide once
-        # normalised and change when a user renames themselves.
-        asyncio.to_thread(ask_stuff, message_clean, str(message.author.id), MessageSource.DISCORD_TEXT,
-                          stream_q, author)
-    )
-    await _stream_to_message(original_message, stream_q, query_task)
-
+    # Nothing between the membership check above and this add awaits, so two
+    # messages from one user cannot both get past it.
+    _conversations_in_progress.add(user_key)
     try:
-        original_response = await query_task
-    except Exception as e:
-        logger.error(f"Conversation error: {e}")
-        original_response = _classify_error(e)
+        logger.info(f"Conversational request from {author}: {message_clean}")
 
-    await chunk_and_send(message.channel, original_message, original_response)
+        original_message = await message.channel.send("▌")
+
+        stream_q: queue.Queue = queue.Queue()
+        query_task = asyncio.ensure_future(
+            asyncio.to_thread(ask_stuff, message_clean, user_key, MessageSource.DISCORD_TEXT, stream_q, author)
+        )
+        await _stream_to_message(original_message, stream_q, query_task)
+
+        try:
+            original_response = await query_task
+        except ConversationInProgressError:
+            original_response = _CONVERSATION_BUSY_MESSAGE
+        except Exception as e:
+            logger.error(f"Conversation error: {e}")
+            original_response = _classify_error(e)
+
+        await chunk_and_send(message.channel, original_message, original_response)
+    finally:
+        _conversations_in_progress.discard(user_key)
 
 
 @client.event
